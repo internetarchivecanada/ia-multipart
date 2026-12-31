@@ -25,10 +25,27 @@ in one day, to the Internet Archive Europe ETD project.)
 
 IA's S3 endpoint (`s3.us.archive.org`) honors AWS-style **multipart
 uploads**, which turn every part into a server-acknowledged checkpoint: a
-death costs at most one part (default 100 MiB). `iamp.py` journals progress
+death costs at most one part per worker (100 MiB each, more for files over
+~1.6 GB). `iamp.py` journals progress
 next to the source file (`<file>.iamp.json`) and rerunning the identical
 command skips finished parts. When the source file changes (size or mtime),
 the journal invalidates itself and the upload starts fresh.
+
+It also looks after archive.org's side:
+
+- **Fewer catalog tasks.** archive.org runs one task per part, so a big file
+  gets bigger parts (at most 16) instead of a task per 100 MiB, and a file that
+  fits in one part goes up as one plain PUT.
+- **"Slow Down" means wait.** When archive.org answers 503 SlowDown it is
+  overloaded and nothing is wrong with the upload: `iamp.py` waits and asks
+  again (for up to 12 hours per request) without using up `--retries`.
+- **Never two completions for one upload.** If the reply to the completion is
+  lost, archive.org may already have queued the assembly; a blind retry queues a
+  second one, which fails and blocks the item. `iamp.py` looks in the item's
+  task list first and resends only if the task is not there.
+- **One `iamp.py` per file.** A second run on the same file waits for the first,
+  and does not send the file again if the first just did (not on Windows, which
+  has no `fcntl`).
 
 ## Protocol notes (learned by probing, 2026-08-26 — none of this is documented)
 
@@ -66,28 +83,54 @@ kill-and-resume mid-upload:
 ```
 iamp.py ITEM FILE
   --remote-name NAME     name in the item (default: basename)
-  --part-mb 100          part size; a death costs at most this much
-  --retries 6            per-request retry budget, exponential backoff
-  --parallel 1           concurrent part uploads (IA accepts them; probed at
-                         1.7x serial with 4 workers — worth >1 only when one
-                         stream can't fill your uplink)
+  --part-mb N            part size in MiB, 5 to 5120. Default: 100, more for a
+                         file over ~1.6 GB so that it has at most 16 parts. A
+                         death costs at most one part per worker
+  --parallel 2           concurrent part uploads. Parts stream from disk, so a
+                         worker costs no memory
+  --retries 6            per-request tries, with a growing wait between them
+  --no-derive            queue no derive (same as --header x-archive-queue-derive:0)
+  --config FILE          the ia.ini whose keys upload
   --metadata K:V         x-archive-meta-* (applies if the item is created);
                          repeat a key for a list: --metadata collection:a --metadata collection:b
   --header K:V           any extra header (sent on the initiate, the single PUT
-                         and the completion request), e.g. x-archive-queue-derive:0
+                         and the completion request), e.g.
+                         x-archive-keep-old-version:0
   --multipart            use multipart even when the file fits in one part
                          (by default such a file is one PUT with Content-MD5:
                          one IA task instead of two, and a death costs the same)
+  --whole-max-gb N       send files up to N GB as ONE PUT even if bigger than a
+                         part: one IA task, but a death resends the whole file.
+                         After 2 failures it goes in parts. Default: off
 ```
 
-Credentials come from `~/.config/internetarchive/ia.ini` (run `ia configure`
-once).
+`$IAMP_PART_MB`, `$IAMP_PARALLEL` and `$IAMP_WHOLE_MAX_GB` set the defaults of
+those three options. Far from archive.org, where one TCP stream gets only a
+fraction of the uplink, more and smaller parts help: from Europe we measured
+about 200 KB/s with one stream and 7 MB/s with `--parallel 12`.
+
+**A file that is still being written** can go up while it grows, if it is
+append-only:
+
+```
+iamp.py ITEM FILE --chase --final-marker PATH [--poll 10] [--chase-timeout 28800]
+```
+
+Full parts are sent as soon as the writer is past them; the upload completes
+once PATH exists, which the writer creates after closing the file. If PATH does
+not appear in time, `iamp.py` exits with 3 and keeps the journal, so the same
+command goes on from there.
+
+Credentials come from `--config`, else `$IA_CONFIG_FILE`, else
+`~/.config/internetarchive/ia.ini` (run `ia configure` once).
 
 ## Caveats
 
 - The journal trusts its own record of uploaded parts; it does not re-list
   parts server-side on resume. A journal deleted mid-upload means starting
   over (the orphaned upload id is eventually garbage-collected by IA).
+- `<file>.iamp.lock` (empty) stays next to the source file afterwards. It can be
+  deleted when no `iamp.py` is running on that file.
 - One file per invocation, by design. Loop for many files; the interesting
   problem was never the loop.
 
@@ -134,7 +177,8 @@ Library use: `iamd.download(item, name, dest, jobs=4, part_mb=64, seed=None)
 -> md5`. Raises on size/md5 mismatch and keeps the partial for a retry.
 
 Tests: `python3 -m pytest tests/` (needs `pytest`; a local Range-honouring
-HTTP server stands in for the datanodes, including a throttled one).
+HTTP server stands in for the datanodes, including a throttled one; the upload
+tests make no request to archive.org).
 
 Built by the Internet Archive Europe ETD project
 (github.com/internetarchivecanada/etd). Tests ran against items in
