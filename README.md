@@ -138,9 +138,20 @@ Credentials come from `--config`, else `$IA_CONFIG_FILE`, else
 
 ```
 ./iamd.py etd-work-files abstract-texts.jsonl.gz ./abstract-texts.jsonl.gz
+./iamd.py 'https://archive.org/download/ITEM/NAME' [DEST]     # or a link copied from a browser; quote it
   --jobs 4        parallel streams for THIS file (default 4, ceiling 8)
-  --part-mb 64    part size; a death costs at most this much
+  --part-mb N     part size; a death costs at most this much per stream.
+                  Default: 64, less for a file under 1 GiB, so that it has
+                  parts enough to try every server
+  --config FILE   the ia.ini of the account to read as
 ```
+
+DEST may be a folder; with a link it may be left out. Links to
+`/download/ITEM/NAME`, `/details/ITEM/NAME` and a file on a datanode all work.
+
+It reads as your `ia` account (`--config`, else `$IA_CONFIG_FILE`, else `ia`'s
+default file), so files your account may read in access-restricted items
+download too. Without an account it downloads public files.
 
 **Why.** One HTTP stream from far away is slow whatever the pipe: from the
 US Midwest we measured 0.4–1.5 MB/s per connection to archive.org datanodes,
@@ -149,12 +160,13 @@ finished on a laptop that goes offline. Neither `ia download` nor `ia-cli`
 splits a file into ranges (`ia-cli -j` parallelises across *files*).
 
 **How.** The item's `/metadata` gives the file's size, md5 and datanodes
-(`d1`, `d2`, `dir`). The file is split into fixed parts; workers fetch
+(`d1`, `d2`, `dir`), and any further copies (`alternate_locations`). The file is split into fixed parts; workers fetch
 `Range:` requests and `pwrite()` each part at its offset into `<dest>.part`;
 every finished part is journaled in `<dest>.parts.json`, so a death costs at
 most one part and rerunning the same command resumes. When all parts are in,
 the whole file's md5 is checked against the manifest and it is renamed into
-place. A `seed=` (library) lets a `curl -C -` partial be credited instead of
+place. If the md5 is wrong, the journal is emptied and the next run fetches
+every part again. A `seed=` (library) lets a `curl -C -` partial be credited instead of
 refetched.
 
 **Routes are adaptive** because not every item is on two servers and the two
@@ -164,7 +176,9 @@ the slow one). Each route is probed once, then new parts go to the fastest by
 a per-stream throughput average, with 1-in-8 exploration so a recovered node
 is rediscovered; a stream crawling under 0.3x the best route switches route
 mid-part and continues from the byte it reached. A solo-node item (`d1 ==
-d2`) simply has one direct route plus the redirect.
+d2`) simply has one direct route plus the redirect. On a machine inside
+archive.org, the copy at its own site is tried first; `$IAMD_PREFER` (e.g.
+`.ca.archive.org`, or `none`) sets that by hand.
 
 **The cap is per file.** One file lives on one datanode pair, and that pair
 is what we must not badger: default 4 streams, hard ceiling 8 (`MAX_JOBS`,
@@ -173,8 +187,8 @@ items at once is not counted against it. Measured on the 11 GB file above:
 single curl 4.4 MB/s at best, four static streams 3.3 MB/s (two thirds of
 them stuck on the slow node), four adaptive streams 4.4–4.8 MB/s sustained.
 
-Library use: `iamd.download(item, name, dest, jobs=4, part_mb=64, seed=None)
--> md5`. Raises on size/md5 mismatch and keeps the partial for a retry.
+Library use: `iamd.download(item, name, dest, jobs=4, part_mb=None, seed=None,
+hdr=iamd.ia_headers()) -> md5` (leave `hdr` out to read without an account). Raises on size/md5 mismatch and keeps the partial for a retry.
 
 Tests: `python3 -m pytest tests/` (needs `pytest`; a local Range-honouring
 HTTP server stands in for the datanodes, including a throttled one; the upload
